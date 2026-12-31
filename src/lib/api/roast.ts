@@ -25,9 +25,11 @@ export async function roastPage(url: string): Promise<RoastResult> {
 
   if (error) {
     console.error('Error calling roast-page function:', error);
+    // The function explains itself in the response body, e.g. when today's limit is reached
+    const body = await error.context?.json?.().catch(() => null);
     return { 
       success: false, 
-      error: error.message || 'Failed to analyze page' 
+      error: body?.error || error.message || 'Failed to analyze page' 
     };
   }
 

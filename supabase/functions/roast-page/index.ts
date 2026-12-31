@@ -1,9 +1,33 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2.57.4";
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
 };
+
+const LIMIT_MESSAGES: Record<string, string> = {
+  visitor_limit: "That's all your roasts for today. Come back tomorrow for more.",
+  daily_limit: "We've hit today's roast limit. Come back tomorrow.",
+};
+
+/** Counts this roast against today's limits (see the daily_roast_limit migration). */
+async function takeRoast(req: Request): Promise<string> {
+  const secret = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
+  const ip = req.headers.get('cf-connecting-ip') ?? req.headers.get('x-forwarded-for')?.split(',')[0].trim();
+  const supabase = createClient(Deno.env.get('SUPABASE_URL')!, secret, { auth: { persistSession: false } });
+  const { data, error } = await supabase.rpc('take_roast', { p_visitor: ip ? await keyedHash(ip, secret) : null });
+  if (error) throw new Error(`Couldn't check the roast limit: ${error.message}`);
+  return data;
+}
+
+/** So we can count visits from an address without storing it. */
+async function keyedHash(value: string, secret: string): Promise<string> {
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const signature = await crypto.subtle.sign('HMAC', key, encoder.encode(value));
+  return [...new Uint8Array(signature)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+}
 
 serve(async (req) => {
   // Handle CORS preflight requests
@@ -14,9 +38,9 @@ serve(async (req) => {
   try {
     const { url } = await req.json();
 
-    if (!url) {
+    if (typeof url !== 'string' || !url.trim() || url.length > 2000) {
       return new Response(
-        JSON.stringify({ success: false, error: 'URL is required' }),
+        JSON.stringify({ success: false, error: 'Enter the address of the page to roast' }),
         { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
       );
     }
@@ -44,6 +68,22 @@ serve(async (req) => {
     let formattedUrl = url.trim();
     if (!formattedUrl.startsWith('http://') && !formattedUrl.startsWith('https://')) {
       formattedUrl = `https://${formattedUrl}`;
+    }
+
+    if (!URL.canParse(formattedUrl)) {
+      return new Response(
+        JSON.stringify({ success: false, error: "That doesn't look like a web address" }),
+        { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
+
+    // Everything after this costs money
+    const allowance = await takeRoast(req);
+    if (allowance !== 'ok') {
+      return new Response(
+        JSON.stringify({ success: false, error: LIMIT_MESSAGES[allowance] }),
+        { status: 429, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
     }
 
     console.log('Scraping URL:', formattedUrl);
